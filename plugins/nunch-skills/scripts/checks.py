@@ -18,7 +18,9 @@ or from the CLI:
 
 Failure codes (stable API — tests and fixtures reference these):
     empty_output       output is blank
-    hayeot_injection   '하였' count increased vs original
+    hayeot_injection   '하였' count increased vs original. Exception: when
+                       the original is pure 하였체 (no '했' at all), clause
+                       splitting may add up to one '하였' per new sentence
     cliche_injection   a boilerplate phrase appeared/increased vs original
     colloquial_erased  colloquial sentence endings (해요체) wiped out
     heading_lost       a heading line disappeared entirely
@@ -62,6 +64,25 @@ def _norm_ws(s: str) -> str:
 # ===========================================================================
 
 HAYEOT_RE = re.compile(r"하였")
+HAESS_RE = re.compile(r"했")
+
+# '하였' 증가가 곧 격식 상향은 아니다. 등위절 분절("확인하고, 명시하였다" →
+# "확인하였다. 명시하였다.")은 공유되던 과거 표지를 문장마다 하나씩 요구하므로
+# 같은 register 안에서도 '하였' 을 늘린다. 새 표지는 원문의 과거 문체를
+# 물려받는다 — 원문에 '했' 이 없고 '하였' 만 있으면(순수 '하였'체) 물려받을 수
+# 있는 형태가 '하였' 뿐이라 증가가 상향이 아니다. '했' 이 하나라도 있거나 과거
+# 표지가 아예 없는 원문은 기존대로 증가 자체를 FAIL 로 본다.
+#
+# 허용량은 새로 생긴 문장 수까지다. 분절은 문장을 늘리고, 현재형을 과거형으로
+# 바꾸는 시제 변경("공개한다" → "공개하였다")은 늘리지 않는다. 상한 없이 열면
+# 시제 변경이 P0~P5 전부를 통과한다. 문장 경계는 종결 부호 + 공백·끝으로 센다
+# — "3.5%" 같은 소수점은 뒤에 공백이 없어 세지 않는다.
+SENT_END_RE = re.compile(r"[.?!…]+(?=\s|$)")
+# 단, 이미 '하였'을 단 연결어미("실시하였고,")를 자른 분절은 새 표지를 요구하지 않는다
+# ("실시하였다."로 끝맺을 뿐 '하였' 수는 그대로). 그 분절까지 허용량에 넣으면 남는 몫이
+# 다른 문장의 시제 변경("제시한다" → "제시하였다")을 통과시켰다. 그래서 이런 연결어미가
+# 줄어든 만큼은 허용량에서 뺀다.
+HAYEOT_CONN_RE = re.compile(r"하였(?:고|으며|으나|으니|으므로|는데|지만)")
 
 # Boilerplate phrases the rewriter must never ADD. Increase-only gate:
 # if the original already contains one, keeping it is not a failure.
@@ -77,7 +98,18 @@ CLICHE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 # Sentence-final 요 (해요체/구어 종결). Counts "~인데요." "~거든요?" etc.
-YO_ENDING_RE = re.compile(r"요\s*(?:[.?!…]|$)", re.MULTILINE)
+# 해요체 종결은 용언 활용이다. 그런데 `요` 로 끝나는 한자 명사가 개조식 종결로
+# 쓰이면("보완 필요.", "추진 개요.") 같은 표면형이 된다. 그것을 구어 종결로 세면
+# `colloquial_erased` 가 발동해 **올바른 윤문 결과를 롤백시킨다**(PR #94 지적).
+#
+# `요` 직전 한 음절로 배제한다. 목록에 `고` 는 넣지 않는다 — "그렇게 하고요" 처럼
+# 진짜 해요체 연결형이 같은 음절을 쓰기 때문이다. 같은 이유로 `세`(주세요)·
+# `네`(그렇네요)·`죠` 계열도 건드리지 않는다. 아래 음절들은 해요체 활용으로
+# 나타나지 않는 한자 명사의 끝음절 앞자리다.
+_YO_NOUN_HEADS = "필중개수주소강동풍"
+YO_ENDING_RE = re.compile(
+    rf"(?<![{_YO_NOUN_HEADS}])요\s*(?:[.?!…]|$)", re.MULTILINE
+)
 
 # colloquial_erased fires only when the original is clearly colloquial
 # (>= MIN_YO endings) AND the output keeps less than KEEP_RATIO of them.
@@ -91,7 +123,13 @@ def check_register(original: str, output: str) -> list[Failure]:
 
     a = len(HAYEOT_RE.findall(original))
     b = len(HAYEOT_RE.findall(output))
-    if b > a:
+    pure_hayeot = a > 0 and not HAESS_RE.search(original)
+    new_sents = len(SENT_END_RE.findall(output)) - len(SENT_END_RE.findall(original))
+    hayeot_conn_split = max(
+        0, len(HAYEOT_CONN_RE.findall(original)) - len(HAYEOT_CONN_RE.findall(output))
+    )
+    allowed = max(0, new_sents - hayeot_conn_split) if pure_hayeot else 0
+    if b - a > allowed:
         fails.append(Failure(
             "hayeot_injection",
             f"'하였' 계열이 원문 {a}회 → 윤문본 {b}회로 늘었습니다 (격식 상향 주입)",
@@ -154,13 +192,39 @@ def extract_headings(text: str) -> list[tuple[str, str]]:
     return heads
 
 
+# 제목의 이모지·장식 기호(#216). C-5 처방이 제목에서 이모지를 지우라고 하므로 제목 비교에서 뺀다.
+# 이모지 결합 문자(ZWJ·VS16·키캡), 도형(■▶◆), 기타 기호·딩뱃(★✅), 기호·화살표(⭐), 그림 문자 블록만
+# 대상이다 — ℃·%·→ 같은 단위·수식 기호는 범위 밖이라 그대로 비교한다.
+_HEADING_DECORATION = re.compile(
+    "[\u200d\u20e3\ufe0f\u25a0-\u25ff\u2600-\u27bf\u2b00-\u2bff\U0001f000-\U0001faff]"
+)
+
+
+def _strip_decoration(line: str) -> str:
+    return _norm_ws(_HEADING_DECORATION.sub("", line))
+
+
+# 제목 끝의 장르 상투구(#216 재현 1). 지시 대상·사실·수치를 바꾸지 않는 꼬리만 —
+# '분석·연구·전망'처럼 내용을 말하는 낱말은 넣지 않는다(빠지면 여전히 heading_lost).
+_HEADING_CLICHE = re.compile(
+    r"\s*(?:에\s?(?:대한|관한)\s?(?:고찰|소고|단상|탐구|소론)|에\s?대하여|[:：]\s?(?:고찰|소고))\s*([?？]?)$"
+)
+
+
+def _strip_cliche(line: str) -> str:
+    return _norm_ws(_HEADING_CLICHE.sub(r"\1", line))
+
+
 def check_headings(original: str, output: str) -> list[Failure]:
     fails: list[Failure] = []
-    out_lines = {_norm_ws(l) for l in output.splitlines() if l.strip()}
+    out_lines = {_strip_decoration(l) for l in output.splitlines() if l.strip()}
+    out_bare = {_strip_cliche(l) for l in out_lines}
     out_joined = _norm_ws(output)
     for line, core in extract_headings(original):
-        if line in out_lines:
+        if _strip_decoration(line) in out_lines:
             continue
+        if _strip_cliche(_strip_decoration(line)) in out_bare:
+            continue  # 제목 줄·수준·내용은 그대로, 장르 상투구 꼬리만 덜어 냄
         if core in out_joined:
             fails.append(Failure(
                 "heading_absorbed",
@@ -178,7 +242,9 @@ def check_headings(original: str, output: str) -> list[Failure]:
 # ("...증가했다.1)"). A space-preceded or line-leading "N) " is a footnote
 # DEFINITION label, not an inline marker. '(3)' style headings are excluded
 # by the '(' lookbehind; '(2024)' style years by the digit lookbehind.
-_INLINE_MARKER = re.compile(r"(?<=\S)(?<![(\d])(\d{1,3})\)")
+# Decimals like '(겹침 0.2)' are excluded by the digit+'.' lookbehind, which
+# still keeps a marker after a sentence-final period ("...증가했다.1)").
+_INLINE_MARKER = re.compile(r"(?<=\S)(?<![(\d])(?<!\d\.)(\d{1,3})\)")
 _DEF_LABEL = re.compile(r"(?:^|(?<=\s))(\d{1,3})\)\s")
 _NUM_TOKEN = re.compile(r"\d+(?:[.,]\d+)*")
 
@@ -215,6 +281,27 @@ def extract_defs(text: str) -> dict[str, str]:
     return defs
 
 
+# Other marker styles a 「N) 」 definition may belong to: superscript
+# ("…다.³⁾", "…다³") and bracket ("…다[3]"). Used only to decide which
+# 「N) 」 lines are definitions; count/anchor checks stay on _INLINE_MARKER.
+# Superscripts right after a Latin letter or digit are units ("m²", "cm³").
+_SUP_DIGITS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
+_SUP_MARKER = re.compile(r"(?<![A-Za-z0-9])([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})⁾?")
+_BRACKET_MARKER = re.compile(r"(?<=\S)\[(\d{1,3})\]")
+
+
+def _referenced_numbers(text: str) -> set[str]:
+    """Footnote numbers that have a marker somewhere outside 「N) 」 lines."""
+    nums = {n for n, _ in extract_inline_markers(text)}
+    for line in text.splitlines():
+        if _DEF_LINE.match(line):
+            continue
+        nums.update(m.group(1).translate(_SUP_DIGITS)
+                    for m in _SUP_MARKER.finditer(line))
+        nums.update(m.group(1) for m in _BRACKET_MARKER.finditer(line))
+    return nums
+
+
 def _nearest_num_before(text: str, pos: int) -> str | None:
     seg = text[max(0, pos - ANCHOR_WINDOW):pos]
     nums = _NUM_TOKEN.findall(seg)
@@ -225,7 +312,12 @@ def check_footnotes(original: str, output: str) -> list[Failure]:
     fails: list[Failure] = []
     in_markers = extract_inline_markers(original)
     out_markers = extract_inline_markers(output)
-    if not in_markers and not extract_defs(original):
+    # A 「N) 」 line is a footnote definition only if the body carries a
+    # marker with the same number; otherwise it is a numbered list item
+    # ("1) 2) 3)"), which a rewrite may legitimately touch.
+    refs = _referenced_numbers(original)
+    in_defs = {n: c for n, c in extract_defs(original).items() if n in refs}
+    if not in_markers and not in_defs:
         return fails  # original has no footnotes; nothing to protect
 
     if len(out_markers) < len(in_markers):
@@ -254,14 +346,19 @@ def check_footnotes(original: str, output: str) -> list[Failure]:
     # marker (numbers are immutable under the skill's iron rules, so they
     # survive a legitimate rewrite). Markers with no nearby number in the
     # original are skipped — count/set checks still cover their existence.
-    out_first_pos = {}
+    # The k-th marker of a number is compared with the k-th marker of the same
+    # number in the output; a missing k-th marker is left to the count check.
+    out_pos: dict[str, list[int]] = {}
     for n, p in out_markers:
-        out_first_pos.setdefault(n, p)
+        out_pos.setdefault(n, []).append(p)
+    seen: dict[str, int] = {}
     for num, pos in in_markers:
+        k = seen.get(num, 0)
+        seen[num] = k + 1
         anchor = _nearest_num_before(original, pos)
-        if anchor is None or num not in out_first_pos:
+        if anchor is None or k >= len(out_pos.get(num, [])):
             continue
-        out_anchor = _nearest_num_before(output, out_first_pos[num])
+        out_anchor = _nearest_num_before(output, out_pos[num][k])
         if out_anchor != anchor:
             fails.append(Failure(
                 "footnote_anchor",
@@ -269,7 +366,6 @@ def check_footnotes(original: str, output: str) -> list[Failure]:
                 f"(인접 수치 앵커 '{anchor}' → '{out_anchor}'): 인용 출처 변조 위험",
             ))
 
-    in_defs = extract_defs(original)
     out_defs = extract_defs(output)
     for num, content in in_defs.items():
         if num not in out_defs:
@@ -385,7 +481,10 @@ _SPEECH_MARK_RE = re.compile(
 # 인용 닫힘 직후의 "~고/~라고 + 용언"은 동사가 무엇이든 발화·전거 구문이다
 # ("…"고 말했다 / "…"라고 보고하였다 / "…"으로 정의한다). 어휘 사전은 새는 반면
 # (실측: "보고하였다" 누락으로 학술 인용이 무보호), 이 구조 신호는 포괄적이다.
-_ATTRIB_AFTER_RE = re.compile(r'^[""\"]?\s*(?:[이으]?라고|고|[으]?로)\s*[가-힣]{1,8}(?:하|했|한다|된다|였|입니다)')
+# 맨 앞 문자 클래스는 extract_quotes 가 뽑는 닫는 따옴표 전부(" ” 」 』)다 — 예전 클래스는
+# 세 글자가 모두 ASCII 0x22 라 둥근 따옴표·낫표 뒤에서 한 번도 매칭되지 않았다.
+# 용언 앞 음절은 0개부터 — "…"고 했다 / "…"라고 한다 처럼 맨 '하다' 활용이 가장 흔하다.
+_ATTRIB_AFTER_RE = re.compile(r'^["”」』]?\s*(?:[이으]?라고|고|[으]?로)\s*[가-힣]{0,8}(?:하|했|한다|된다|였|입니다)')
 
 
 def _is_protected_quote(original: str, span: str) -> bool:
@@ -423,6 +522,14 @@ def check_quotes(original: str, output: str) -> list[Failure]:
 _SUMMARY_BLOCK_RE = re.compile(r"<!--\s*HUMANIZE-SUMMARY\b.*", re.DOTALL)
 
 
+def split_summary_block(text: str) -> tuple[str, str]:
+    """본문과 보존해야 할 ``HUMANIZE-SUMMARY`` 메타 블록을 나눈다."""
+    match = _SUMMARY_BLOCK_RE.search(text)
+    if match is None:
+        return text, ""
+    return text[:match.start()], text[match.start():]
+
+
 def strip_summary_block(text: str) -> str:
     """final.md 끝의 <!-- HUMANIZE-SUMMARY --> 메타 블록을 제거한다.
 
@@ -430,7 +537,8 @@ def strip_summary_block(text: str) -> str:
     같은 표현이 들어가 채점기가 본문 주입으로 오판하는 것을 막는다
     (verify_change_rate.py와 동일한 처리).
     """
-    return _SUMMARY_BLOCK_RE.sub("", text).strip()
+    body, _ = split_summary_block(text)
+    return body.strip()
 
 
 def run_checks(original: str, output: str) -> list[Failure]:
