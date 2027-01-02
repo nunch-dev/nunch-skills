@@ -9,7 +9,7 @@
 
 quick-rules와 다른 점: quick-rules는 `quick: true`(표층 패턴)만 담지만,
 진단은 문서 레벨 패턴(C-8 대구·E-1 리듬·D-6 결말공식 등 quick: false
-23종)을 반드시 봐야 한다. 그래서 이 인덱스는 **71패턴 전수**를 담는다 —
+다수)을 반드시 봐야 한다. 그래서 이 인덱스는 **전 패턴 전수**를 담는다 —
 quick-rules로 대체할 수 없는 이유가 이것이다.
 
 입력:
@@ -53,7 +53,9 @@ _OUT = os.path.join(_REFS, "diagnosis-rules.md")
 # 콘텐츠가 아닌 불릿 프리픽스 — 정의 추출에서 제외.
 _NON_DEF_BULLET = re.compile(r"^- (?:예[:：\s]|처방[:：]|주의[:：]|예외[:：]|_)")
 _DEF_LINE = re.compile(r"^- (?:패턴|정의)[:：]\s*(.+)$")
-_EXAMPLE_LINE = re.compile(r"^- 예[:：]?\s*(.+)$")
+# '예' 뒤에 콜론이나 공백이 와야 한다. 콜론을 선택으로 두면 예문이 다음 줄들에 오는
+# 맨 "- 예:" 줄에서 ':' 자체가 예문으로 잡혔다(A-16 이 "· 예: :" 로 생성).
+_EXAMPLE_LINE = re.compile(r"^- 예(?:[:：]\s*|\s+)(.+)$")
 _BOLD = re.compile(r"\*\*")
 
 # 진단 인덱스 길이 상한(문자 수) — 부피 게이트용.
@@ -73,7 +75,24 @@ def _clean(s: str) -> str:
 
 
 def _cut(s: str, limit: int) -> str:
-    return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
+    """길이를 자르면서 마크다운 강조·괄호가 열린 채 끝나지 않게 한다.
+
+    컷 지점이 `**` 안이나 `(` 뒤면 생성물에 닫히지 않은 강조·괄호가 남아
+    렌더가 깨진다(A-10 시그니처가 `(**의학·법률·정책 텍스트는 미적용…` 으로
+    잘려 있었다). 열린 괄호가 있으면 그 앞에서 자르고, `**` 가 홀수면 마지막
+    조각을 떼어 짝을 맞춘다.
+    """
+    if len(s) <= limit:
+        return s
+    cut = s[: limit - 1].rstrip()
+    # 닫히지 않은 여는 괄호 앞에서 자른다.
+    for op, cl in (("(", ")"), ("[", "]"), ("「", "」"), ("『", "』")):
+        if cut.count(op) > cut.count(cl):
+            cut = cut[: cut.rindex(op)].rstrip()
+    # `**` 가 홀수면 마지막 것을 떼어 짝을 맞춘다.
+    if cut.count("**") % 2:
+        cut = cut[: cut.rindex("**")].rstrip()
+    return cut + "…"
 
 
 def extract_details(text: str) -> dict[str, dict[str, str | None]]:
@@ -119,8 +138,10 @@ def render(patterns: list[dict], details: dict[str, dict[str, str | None]]) -> s
         "",
         "> **자동 생성 — 직접 편집 금지.** `scripts/build_diagnosis_rules.py`가",
         "> SSOT `ai-tell-taxonomy.md`에서 생성한다. 진단 콜 전용 — 예문 전수·",
-        "> 처방·학술 인용·버전주석은 SSOT 참조. **71패턴 전수** 수록",
+        f"> 학술 인용·버전주석은 SSOT 참조. **{len(patterns)}패턴 전수** 수록",
         "> (문서 레벨 quick:false 패턴 포함 — quick-rules로 대체 불가).",
+        "> `처방:` 줄은 quick 룰북에서 강등된 패턴에만 있다 — 그 ID를 지목하면",
+        "> 진단문에 이 처방을 인라인으로 옮긴다(monolith 룰북에는 없다).",
         "",
         "심각도: **S1** 결정적(1회로 확신) / **S2** 강함(3회+ 반복 시 티) / "
         "**S3** 약함(중첩 시 강화) / 미표기 = SSOT의 카테고리 서술 참조.",
@@ -178,6 +199,13 @@ def render(patterns: list[dict], details: dict[str, dict[str, str | None]]) -> s
         if "S1" in sev and example:
             line2 += f" · 예: {_cut(example, _EX_MAX)}"
         out.append(line2)
+
+        # quick 룰북에서 강등된 패턴은 처방을 함께 싣는다. 강등 전에는 quick_fix 가
+        # quick-rules 를 거쳐 monolith 에 갔지만, 강등 뒤에는 진단이 "처방을 진단문에
+        # 인라인으로 적어" 넘겨야 하는데 그 원천이 런타임 어디에도 없었다. 보수 가드
+        # (A-16 "불확실하면 유지" 등)가 잘리지 않도록 길이 컷을 하지 않는다.
+        if p["quick"] is False and p.get("fix"):
+            out.append(f"  처방: {_clean(p['fix'])}")
     out.append("")
     return "\n".join(out)
 
@@ -194,7 +222,7 @@ def build() -> tuple[str, list[dict]]:
     details = extract_details(taxonomy)
     rendered = render(patterns, details)
 
-    # 구조 자가 검증 — 71 ID 전수 + 빈 항목 0 (조용한 누락 금지).
+    # 구조 자가 검증 — 전 ID 전수 + 빈 항목 0 (조용한 누락 금지).
     ids_in = {p["id"] for p in patterns}
     ids_out = set(re.findall(r"^- \*\*([A-J]-\d+)\*\*", rendered, re.M))
     if ids_in != ids_out:
